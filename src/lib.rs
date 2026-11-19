@@ -2270,8 +2270,9 @@ pub(crate) fn resolve_declared_input(
 }
 
 /// The `Input:` tags naming `file`, latest declaration first: the tag a forward query uses and
-/// every matching tag. An unresolvable relative input matches by file name only when all such
-/// declarations name the same raw path.
+/// every matching tag. Absolute and resolved relative declarations match only by canonical
+/// identity or their exact path. Only when none matches exactly do unresolved relative
+/// declarations match by file name, and only when all of those name the same raw path.
 pub(crate) fn forward_input_tags(
     inputs: &[(u32, String)],
     file: &Path,
@@ -2281,46 +2282,43 @@ pub(crate) fn forward_input_tags(
     let pdf_dir = pdf.parent().unwrap_or(Path::new("."));
     let cwd = std::env::current_dir().ok();
     let cwd = cwd.map(|dir| fs::canonicalize(&dir).unwrap_or(dir));
-    let resolve =
-        |raw: &Path| resolve_relative_input(raw, cwd.as_deref(), Some(pdf_dir), sidecar_dir);
+    let name = file.file_name();
     let mut matching = std::collections::HashSet::new();
     let mut input_tag = None;
+    // Unresolved relative declarations sharing `file`'s name, latest first.
+    let mut unresolved = Vec::new();
     for (tag, raw_path) in inputs.iter().rev() {
         let raw = Path::new(raw_path);
-        let normalized = if raw.is_absolute() {
-            Some(fs::canonicalize(raw).unwrap_or_else(|_| raw.to_owned()))
+        let path = if raw.is_absolute() {
+            fs::canonicalize(raw).unwrap_or_else(|_| raw.to_owned())
+        } else if let Some(path) =
+            resolve_relative_input(raw, cwd.as_deref(), Some(pdf_dir), sidecar_dir)
+        {
+            path
         } else {
-            resolve(raw).or_else(|| {
-                let path = normalize_absolute(raw, pdf_dir).ok()?;
-                Some(fs::canonicalize(&path).unwrap_or(path))
-            })
+            if name.is_some() && raw.file_name() == name {
+                unresolved.push((*tag, raw_path));
+            }
+            // Its lexical anchor beside the PDF is still an exact path.
+            let Ok(path) = normalize_absolute(raw, pdf_dir) else {
+                continue;
+            };
+            path
         };
-        if normalized.as_deref() == Some(file) {
+        // An absolute declaration also owns its exact lexical spelling.
+        if path == file || raw == file {
             matching.insert(*tag);
             input_tag.get_or_insert(*tag);
         }
     }
-    if input_tag.is_some() {
-        return input_tag.map(|tag| (tag, matching));
+    if let Some(tag) = input_tag {
+        return Some((tag, matching));
     }
-    let name = file.file_name()?;
-    let mut matched_path = None::<&str>;
-    for (tag, raw_path) in inputs.iter().rev() {
-        let raw = Path::new(raw_path);
-        if raw.file_name() != Some(name) || resolve(raw).is_some() {
-            continue;
-        }
-        match matched_path {
-            None => {
-                matched_path = Some(raw_path);
-                input_tag = Some(*tag);
-            }
-            Some(prev) if prev != raw_path => return None,
-            Some(_) => {}
-        }
-        matching.insert(*tag);
-    }
-    input_tag.map(|tag| (tag, matching))
+    let &(tag, first) = unresolved.first()?;
+    unresolved
+        .iter()
+        .all(|&(_, raw_path)| raw_path == first)
+        .then(|| (tag, unresolved.iter().map(|&(tag, _)| tag).collect()))
 }
 
 pub(crate) fn open_regular(path: &Path) -> io::Result<fs::File> {

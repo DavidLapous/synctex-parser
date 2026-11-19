@@ -9175,3 +9175,101 @@ mod remaining_review_tests {
         );
     }
 }
+
+#[test]
+fn forward_input_tags_match_resolved_declarations_only_by_identity() {
+    let (_dir, root) = temp_project(&[
+        ("doc.pdf", "%PDF-1.4\n"),
+        ("a/zok.tex", "Glimvor snazz.\n"),
+        ("b/zok.tex", "Frumple wazzit.\n"),
+    ]);
+    std::os::unix::fs::symlink(root.join("b/zok.tex"), root.join("plonk.tex")).unwrap();
+    let pdf = root.join("doc.pdf");
+    let path = |name: &str| root.join(name).to_str().unwrap().to_owned();
+    let tags = |file: &Path, inputs: &[&str]| {
+        let inputs: Vec<_> = (1..)
+            .zip(inputs.iter().map(|&raw| raw.to_owned()))
+            .collect();
+        forward_input_tags(&inputs, file, &pdf, None).map(|(tag, all)| {
+            let mut all: Vec<_> = all.into_iter().collect();
+            all.sort_unstable();
+            (tag, all)
+        })
+    };
+    let target = root.join("b/zok.tex");
+    let (unrelated, missing) = (path("a/zok.tex"), path("x/zok.tex"));
+    let (exact, alias) = (path("b/zok.tex"), path("plonk.tex"));
+    // Resolved and absolute declarations never join the basename fallback.
+    for inputs in [
+        &[unrelated.as_str()][..],
+        &[missing.as_str()],
+        &["a/zok.tex"],
+        &[unrelated.as_str(), missing.as_str()],
+        &["q9snarf/zok.tex", "q8snarf/zok.tex"],
+    ] {
+        assert_eq!(tags(&target, inputs), None, "{inputs:?}");
+    }
+    for (inputs, expected) in [
+        (&[exact.as_str()][..], (1, vec![1])),
+        (&[alias.as_str()], (1, vec![1])),
+        (&["b/zok.tex"], (1, vec![1])),
+        (&["q9snarf/zok.tex"], (1, vec![1])),
+        (&["q9snarf/zok.tex", "q9snarf/zok.tex"], (2, vec![1, 2])),
+        (&[unrelated.as_str(), "q9snarf/zok.tex"], (2, vec![2])),
+        (&["q9snarf/zok.tex", missing.as_str()], (1, vec![1])),
+        (&[exact.as_str(), "q9snarf/zok.tex"], (1, vec![1])),
+        (
+            &["q9snarf/zok.tex", alias.as_str(), "q8snarf/zok.tex"],
+            (2, vec![2]),
+        ),
+    ] {
+        assert_eq!(tags(&target, inputs), Some(expected), "{inputs:?}");
+    }
+    // A missing or non-canonical declaration still owns its own exact lexical path.
+    assert_eq!(
+        tags(Path::new(&alias), &[alias.as_str()]),
+        Some((1, vec![1]))
+    );
+    let ghost = root.join("x/zok.tex");
+    assert_eq!(tags(&ghost, &[missing.as_str()]), Some((1, vec![1])));
+    assert_eq!(
+        tags(&root.join("ghost.tex"), &["ghost.tex"]),
+        Some((1, vec![1]))
+    );
+}
+
+#[test]
+fn forward_unrelated_absolute_input_neither_claims_nor_blocks_an_unresolved_relative() {
+    let (_dir, root) = temp_project(&[
+        ("doc.pdf", "%PDF-1.4\n"),
+        ("a/zok.tex", "Glimvor snazz.\n"),
+        ("b/zok.tex", "Frumple wazzit.\n"),
+    ]);
+    let pdf = root.join("doc.pdf");
+    let target = root.join("b/zok.tex");
+    let unrelated = root.join("a/zok.tex");
+    let missing = root.join("x/zok.tex");
+    let forward = |inputs: &[&Path], best_guess| {
+        let sheets = [text_sheet((1, 1), (1, 1)), text_sheet((2, 1), (2, 1))];
+        let sheets: Vec<_> = sheets[..inputs.len()].iter().map(String::as_str).collect();
+        fs::write(root.join("doc.synctex"), synctex_doc(inputs, &sheets)).unwrap();
+        forward_with(
+            &pdf,
+            &target,
+            (1, 1),
+            ForwardSource {
+                best_guess,
+                ..ForwardSource::default()
+            },
+        )
+    };
+    for best_guess in [false, true] {
+        // The unresolved relative owns page 2; the unrelated absolute owns page 1.
+        for absolute in [&unrelated, &missing] {
+            let mixed = forward(&[absolute, Path::new("q9snarf/zok.tex")], best_guess).unwrap();
+            assert_eq!(mixed.page, 2, "{best_guess} {}", absolute.display());
+            let error = forward(&[absolute], best_guess).unwrap_err();
+            assert!(is_forward_unavailable(&error), "{best_guess}: {error}");
+        }
+    }
+}
