@@ -1467,20 +1467,8 @@ pub(crate) fn line_start_word_compiler_line_with_spans(
     } else {
         previous
     };
-    // shortcut: grouped or non-math command boundaries need scope proof for read-ahead.
-    if boundary.contains(['{', '}']) {
+    if !row_ends_in_owned_literal(boundary) {
         return None;
-    }
-    if boundary.contains('\\') {
-        // The boundary is a slice of one line; its own spans and math regions apply.
-        let boundary_spans: Vec<_> = nonprinting_source_spans(boundary).collect();
-        let regions = math::regions_with_spans(boundary, &boundary_spans);
-        if boundary
-            .match_indices('\\')
-            .any(|(at, _)| !contains_byte(&regions, at))
-        {
-            return None;
-        }
     }
     let mut skip_until = 0;
     let mut hidden = known_spans.iter().peekable();
@@ -1519,6 +1507,108 @@ pub(crate) fn line_start_word_compiler_line_with_spans(
     }
     // TeX can tag a continued line's first literal word before advancing its input line.
     Some(previous_line)
+}
+
+/// Whether the one-line `row` ends in literal text its own paragraph flow owns, so that its
+/// end-of-line space continues that paragraph into the next row. Besides text and closed inline
+/// math, the row may hold only balanced groups, known text wrappers with braced arguments,
+/// complete labels, closed top-level `\verb` and closed top-level display math, and a top-level
+/// character or closed inline formula must follow the last of these. Anything else, or
+/// anything left open, rejects.
+fn row_ends_in_owned_literal(row: &str) -> bool {
+    // shortcut: a row without commands, groups or math has no boundary to hide.
+    if !row.contains(['\\', '{', '}', '$']) {
+        return true;
+    }
+    // One forward pass keeps the open group depth, the group depth and closing delimiter of
+    // open math, and whether top-level paragraph material follows the last markup item.
+    let (mut depth, mut math, mut owned) = (0_usize, None::<(usize, &str)>, false);
+    let mut at = 0;
+    while let Some(c) = row[at..].chars().next() {
+        let (mut name, mut next) = ("", at + c.len_utf8());
+        if c == '\\' {
+            (name, next) = math::command(row, at);
+        } else if c == '$'
+            && row[next..].starts_with('$')
+            && math.is_none_or(|(_, close)| close == "$$")
+        {
+            // Inside inline math a second dollar closes it and opens the next formula.
+            next += 1;
+        }
+        let markup = match (&row[at..next], math) {
+            ("$" | "\\(", None) => {
+                math = Some((depth, if c == '$' { "$" } else { "\\)" }));
+                false
+            }
+            // Display math interrupts the paragraph, which resumes only with later material.
+            ("$$" | "\\[", None) if depth == 0 => {
+                math = Some((depth, if c == '$' { "$$" } else { "\\]" }));
+                true
+            }
+            (token, Some((open, close))) if token == close && depth == open => {
+                math = None;
+                let display = matches!(close, "$$" | "\\]");
+                // A closed top-level inline formula is paragraph material of its own.
+                owned |= !display && depth == 0;
+                display
+            }
+            ("$" | "$$" | "\\(" | "\\)" | "\\[" | "\\]", _) => return false,
+            ("{", _) => {
+                depth += 1;
+                math.is_none()
+            }
+            ("}", Some((open, _))) if depth == open => return false,
+            ("}", _) => {
+                let Some(outer) = depth.checked_sub(1) else {
+                    return false;
+                };
+                depth = outer;
+                math.is_none()
+            }
+            // Math commands and text stay inside the formula its own delimiter closes.
+            (_, Some(_)) => false,
+            ("\\verb", None) if depth == 0 => {
+                let open = next + usize::from(row[next..].starts_with('*'));
+                let Some(delimiter) = row[open..].chars().next() else {
+                    return false;
+                };
+                let body = open + delimiter.len_utf8();
+                // An unclosed `\verb` reads on past the row.
+                let Some(length) = row[body..].find(delimiter) else {
+                    return false;
+                };
+                next = body + length + delimiter.len_utf8();
+                true
+            }
+            ("\\label", None) => {
+                let Some((_, end)) = math::group(row, next) else {
+                    return false;
+                };
+                next = end;
+                true
+            }
+            _ if crate::symbols::is_text_font_wrapper(name) || text_style_wrapper(name) => {
+                let open = skip_source_space(row, next);
+                if row.as_bytes().get(open) != Some(&b'{') {
+                    return false;
+                }
+                depth += 1;
+                next = open + 1;
+                true
+            }
+            // shortcut: what an unsupported command reads or ends cannot be bounded here.
+            _ if c == '\\' => return false,
+            // Any other top-level character, such as a word, punctuation or a tie, resumes the
+            // paragraph a display interrupted.
+            _ => {
+                owned |= depth == 0 && !c.is_whitespace();
+                false
+            }
+        };
+        owned &= !markup;
+        at = next;
+    }
+    depth == 0 && math.is_none() && owned
 }
 
 fn valid_printed_header_prefix(source: &str, mut at: usize, header_start: usize) -> bool {

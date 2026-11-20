@@ -1362,6 +1362,126 @@ fn inverse_line_leading_word_retains_native_readahead_anchor() {
 }
 
 #[test]
+fn closed_markup_before_a_trailing_literal_keeps_native_readahead() {
+    let row = |markup: &str| format!("Plib wan {markup} nuf vor");
+    let source = |previous: &str| format!("Zim zam.\n\n{previous}\n  drezbit yot mex.\n");
+    let resolve_printed = |previous: &str, printed: &str, native: u32| {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(directory.path().join("vexil.tex"), source(previous)).unwrap();
+        let context = format!("{printed}drezbit yot mex.");
+        let result = inverse_output_at(
+            &directory.path().join("vexil.pdf"),
+            ipt(1, 72.0, 120.0, 792.0),
+            Some((&context, context.find("drezbit").unwrap())),
+            3,
+            &format!("Input: vexil.tex\nLine: {native}\n"),
+        )
+        .unwrap();
+        spot(&result)
+    };
+    let resolve_native = |previous: &str, native: u32| {
+        resolve_printed(previous, &format!("{} ", row("xel")), native)
+    };
+    let resolve = |previous: &str| resolve_native(previous, 3);
+    // Markup closed on the row does not move the glyph or the native anchor of the next word.
+    for markup in [
+        "xel",
+        "{xel}",
+        "{{x}e}l",
+        "\\texttt{xel}",
+        "\\textbf{x}el",
+        "\\emph{{x}\\textbf{e}}l",
+        "$x^{2}$ xel",
+        "\\(x^{2}\\) xel",
+        "$$x^{2}$$ xel",
+        "\\[x\\] xel",
+        "\\label{zab:one}xel",
+        "\\verb|{|xel",
+    ] {
+        let previous = row(markup);
+        assert_eq!(resolve(&previous), (4, 2, true), "{previous}");
+        assert_eq!(
+            line_start_word_compiler_line(&source(&previous), 4, 3),
+            Some(3),
+            "{previous}"
+        );
+    }
+    // A closed inline formula alone, or any printed character after a display, ends the row in
+    // its own paragraph flow too; each is paired with the text pdflatex prints before the word.
+    for (previous, printed) in [
+        ("$x$", "x "),
+        ("Pintawa vor okk $$x$$.", ". "),
+        ("Pintawa vor okk $$x$$~", ""),
+    ] {
+        assert_eq!(
+            resolve_printed(previous, printed, 3),
+            (4, 2, true),
+            "{previous}"
+        );
+        assert_eq!(
+            line_start_word_compiler_line(&source(previous), 4, 3),
+            Some(3),
+            "{previous}"
+        );
+    }
+    // Negative controls: no literal owned by the row's paragraph flow before its end.
+    for previous in [
+        "Plib wan {xel nuf vor",
+        "Plib wan xel} nuf vor",
+        "Plib wan \\texttt{xel nuf vor}",
+        "Plib wan xel nuf \\zorp{vor}",
+        "Plib wan xel nuf vor\\par",
+        "Plib wan \\zorp{xel}[nuf] ",
+        "Plib wan \\zorp{xel}*",
+        "Plib wan \\zorp{xel}<2>",
+        "Plib wan \\section{xel} nuf vor",
+        "Plib wan xel nuf vor \\label{zab:one}",
+        "Plib wan \\begin{verbatim} xel nuf vor",
+        "",
+        // Glue, dimensions and paragraph ends are not owned text, nor is what a macro may read.
+        "Plib wan {xel} nuf vor\\vskip 2pt",
+        "Plib wan {xel} nuf vor\\hskip 1pt plus 1fil",
+        "Plib wan {xel} nuf\\par vor",
+        "Plib wan xel nuf \\zorp vor",
+        "Plib wan {xel} \\zorp nuf vor",
+        "Plib wan xel {\\zorp nuf} vor",
+        "Plib wan {xel} \\texttt{\\zorp nuf} vor",
+        // A closing display skips the end-of-line space, and spaces or a comment print nothing
+        // after it; open math or verbatim reads past the row.
+        "Plib wan {xel} nuf vor $$x^{2}$$",
+        "Plib wan xel nuf vor $$x^2$$",
+        "Plib wan xel nuf vor $$x^2$$ ",
+        "Plib wan xel nuf vor $$x^2$$%gat.",
+        "Plib wan xel nuf vor \\[x\\]",
+        "Plib wan xel $$x nuf vor",
+        "Plib wan $x nuf vor",
+        "Plib wan {xel $x} nuf$ vor",
+        "Plib wan \\verb|xel nuf vor",
+    ] {
+        assert_eq!(
+            line_start_word_compiler_line(&source(previous), 4, 3),
+            None,
+            "{previous}"
+        );
+        assert!(!resolve(previous).2, "{previous}");
+    }
+    // Native SyncTeX tags the word after a closing display with its own row; that stays exact.
+    let display = "Plib wan {xel} nuf vor $$x^{2}$$";
+    assert_eq!(resolve_native(display, 4), (4, 2, true));
+    // Group depth is linear scan state, not recursion or a rescan of each group.
+    let nested = |close: &str| format!("Plib {}xel{close} nuf vor", "{".repeat(100_000));
+    let closed = nested(&"}".repeat(100_000));
+    assert_eq!(
+        line_start_word_compiler_line(&source(&closed), 4, 3),
+        Some(3)
+    );
+    assert_eq!(
+        line_start_word_compiler_line(&source(&nested("")), 4, 3),
+        None
+    );
+}
+
+#[test]
 fn multiline_formatting_uses_collected_scope_without_losing_outer_boundaries() {
     for wrapper in [
         "textbf",
