@@ -9176,13 +9176,18 @@ mod remaining_review_tests {
     }
 }
 
-#[test]
-fn forward_input_tags_match_resolved_declarations_only_by_identity() {
-    let (_dir, root) = temp_project(&[
+/// `doc.pdf` plus same-basename sources `a/zok.tex` and `b/zok.tex`.
+fn zok_pair_project() -> (tempfile::TempDir, PathBuf) {
+    temp_project(&[
         ("doc.pdf", "%PDF-1.4\n"),
         ("a/zok.tex", "Glimvor snazz.\n"),
         ("b/zok.tex", "Frumple wazzit.\n"),
-    ]);
+    ])
+}
+
+#[test]
+fn forward_input_tags_match_resolved_declarations_only_by_identity() {
+    let (_dir, root) = zok_pair_project();
     std::os::unix::fs::symlink(root.join("b/zok.tex"), root.join("plonk.tex")).unwrap();
     let pdf = root.join("doc.pdf");
     let path = |name: &str| root.join(name).to_str().unwrap().to_owned();
@@ -9240,11 +9245,7 @@ fn forward_input_tags_match_resolved_declarations_only_by_identity() {
 
 #[test]
 fn forward_unrelated_absolute_input_neither_claims_nor_blocks_an_unresolved_relative() {
-    let (_dir, root) = temp_project(&[
-        ("doc.pdf", "%PDF-1.4\n"),
-        ("a/zok.tex", "Glimvor snazz.\n"),
-        ("b/zok.tex", "Frumple wazzit.\n"),
-    ]);
+    let (_dir, root) = zok_pair_project();
     let pdf = root.join("doc.pdf");
     let target = root.join("b/zok.tex");
     let unrelated = root.join("a/zok.tex");
