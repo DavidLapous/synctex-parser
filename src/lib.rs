@@ -745,7 +745,6 @@ impl SyncTeXCache {
         build_directory: Option<&Path>,
     ) -> io::Result<(Vec<RawInverseCandidate>, PdfRevision, &mut CachedSyncTeX)> {
         operation.check()?;
-        parser::validate_inverse_point(point)?;
         let Some((companion, sidecar_path)) = companion_revision_and_path_in(pdf, build_directory)?
         else {
             return Err(open_synctex_with_path_in(pdf, build_directory)

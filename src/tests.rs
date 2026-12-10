@@ -535,6 +535,15 @@ fn inverse_validation_precedes_io_and_respects_cancellation() {
         [
             resolve_inverse(&missing, point, None, 1, operation, false),
             resolve_inverse_with_cache(&missing, point, None, 1, operation, false, None),
+            resolve_inverse_with_cache(
+                &missing,
+                point,
+                None,
+                1,
+                operation,
+                false,
+                Some(&mut SyncTeXCache::default()),
+            ),
         ]
     };
     for point in [
@@ -3271,6 +3280,74 @@ f10:50,400
             1
         )
         .is_err()
+    );
+}
+
+#[test]
+fn forward_same_line_groups_keep_native_page_and_node_order() {
+    // Node `id` is a one-glue hbox at x = `id` pt, so each glue has its own visible box.
+    let sheet = |nodes: &[(u32, std::ops::RangeInclusive<u32>)]| {
+        let boxes: String = nodes
+            .iter()
+            .flat_map(|(line, ids)| ids.clone().map(move |id| (line, id)))
+            .map(|(line, id)| format!("(1,1:{id},50:1,1,0\ng1,{line}:{id},50\n)\n"))
+            .collect();
+        format!("[1,1:0,0:100,100,0\n{boxes}]\n")
+    };
+    let tex = Path::new("/tmp/doc.tex");
+    let order = |synctex: &str, line: u32, page_hint: Option<u32>| {
+        let pdf = Path::new("/tmp/doc.pdf");
+        forward_candidates_from_reader_with_options(
+            synctex.as_bytes(),
+            pdf,
+            tex,
+            page_hint,
+            line,
+            false,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|candidate| {
+            let id = (candidate.rect.left * 72.27 / 72.0).round() as u32;
+            (candidate.page, id)
+        })
+        .collect::<Vec<_>>()
+    };
+    let synctex = synctex_doc_unit(
+        65536,
+        &[tex],
+        &[
+            &sheet(&[(5, 1..=4), (7, 11..=15)]),
+            &sheet(&[(5, 21..=24)]),
+            &sheet(&[(5, 31..=34)]),
+        ],
+    );
+    // SyncTeX scans each line group backwards: the last page keeps document order, earlier
+    // finds go after their page's head, and equal weights rank [first, second, last, ...].
+    assert_eq!(
+        order(&synctex, 7, None),
+        [(1, 11), (1, 12), (1, 15), (1, 14), (1, 13)]
+    );
+    let (one, two, three) = (
+        [(1, 4), (1, 1), (1, 3), (1, 2)],
+        [(2, 24), (2, 21), (2, 23), (2, 22)],
+        [(3, 31), (3, 32), (3, 34), (3, 33)],
+    );
+    assert_eq!(order(&synctex, 5, None), [one, two, three].concat());
+    assert_eq!(order(&synctex, 5, Some(3)), [three, two, one].concat());
+    // A repeated first sheet interleaves page 1 around page 2's finds.
+    let synctex = synctex_doc_unit(
+        65536,
+        &[tex],
+        &[&sheet(&[(9, 41..=42)]), &sheet(&[(9, 51..=52)])],
+    )
+    .replace(
+        "Postamble:",
+        &format!("{{1\n{}}}1\nPostamble:", sheet(&[(9, 61..=62)])),
+    );
+    assert_eq!(
+        order(&synctex, 9, None),
+        [(1, 61), (1, 41), (1, 62), (1, 42), (2, 52), (2, 51)]
     );
 }
 

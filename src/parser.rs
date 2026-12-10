@@ -1513,8 +1513,8 @@ pub(crate) fn forward_candidates_from_reader_in(
             if line <= max_l {
                 for exclude_box in [true, false] {
                     let bucket_idx = friend_bucket(tag, line);
-                    let mut pages: Vec<(u32, Vec<usize>)> = Vec::new();
-                    let mut first_page = None::<u32>;
+                    // Deques keep SyncTeX's front and second-slot inserts amortized O(1).
+                    let mut pages: Vec<(u32, std::collections::VecDeque<usize>)> = Vec::new();
                     for &target in friends[bucket_idx].iter().rev() {
                         if (exclude_box && matches!(nodes[target].kind, b'[' | b'(' | b'v' | b'h'))
                             || nodes[target].tag != tag
@@ -1524,17 +1524,15 @@ pub(crate) fn forward_candidates_from_reader_in(
                         }
                         let t_page = nodes[target].page;
                         if pages.is_empty() {
-                            pages.push((t_page, vec![target]));
-                            first_page = Some(t_page);
-                        } else if pages.len() == 1 && Some(t_page) == first_page {
-                            pages[0].1.insert(0, target);
+                            pages.push((t_page, [target].into()));
+                        } else if pages.len() == 1 && pages[0].0 == t_page {
+                            pages[0].1.push_front(target);
                         } else if let Some(entry) = pages.iter_mut().find(|(p, _)| *p == t_page) {
-                            let insert_idx = 1.min(entry.1.len());
-                            entry.1.insert(insert_idx, target);
+                            entry.1.insert(1, target);
                         } else if pages.len() == 1 {
-                            pages.push((t_page, vec![target]));
+                            pages.push((t_page, [target].into()));
                         } else {
-                            pages.insert(0, (t_page, vec![target]));
+                            pages.insert(0, (t_page, [target].into()));
                         }
                     }
                     if !pages.is_empty() {
@@ -2043,11 +2041,11 @@ fn sheet_graphics_boxes(
     out
 }
 
+/// Callers check `point` with [`validate_inverse_point`] before opening the sidecar.
 pub(crate) fn inverse_candidates_in_doc(
     parsed: &ParsedSynctex,
     point: InversePoint,
 ) -> io::Result<Vec<RawInverseCandidate>> {
-    validate_inverse_point(point)?;
     let Some(sheet) = parsed.sheet_list.iter().find(|s| s.page == point.page) else {
         return Ok(Vec::new());
     };
