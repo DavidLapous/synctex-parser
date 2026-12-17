@@ -892,6 +892,35 @@ fn undefined_form_references_parse_as_if_never_recorded() {
 }
 
 #[test]
+fn cached_page_parses_share_the_sidecar_forms_streaming_parses_find() {
+    let sheet = |page: u32, line: u32, refs: &str| {
+        format!("{{{page}\n[1,1:0,0:400,792,0\n(1,{line}:50,100:200,60,0\n{refs})\n]\n}}{page}\n")
+    };
+    // Form 7 follows every sheet; 8 and 9 sit only in a duplicate's and a malformed tag's bodies.
+    let synctex = format!(
+        "SyncTeX Version:1\nInput:1:/tmp/doc.tex\nOutput:pdf\nMagnification:1000\nUnit:65536\n\
+         X Offset:0\nY Offset:0\nContent:\n{}{}{}\
+         <7\n(1,9:0,60:200,60,0\nx1,9:200,60\n)\n>\n\
+         <7\n<8\n(1,11:0,60:200,60,0\n)\n>\n>\n\
+         <x\n<9\n(1,12:0,60:200,60,0\n)\n>\n>\nPostamble:\nCount:30\n",
+        sheet(1, 3, "f9:50,100\nf7:50,100\n"),
+        sheet(2, 4, "f8:50,100\nf7:50,100\n"),
+        sheet(3, 5, "f8:50,100\n"),
+    );
+    let (_dir, root) = temp_project(&[("doc.pdf", "pdf-v1"), ("doc.synctex", &synctex)]);
+    let (pdf, op) = (root.join("doc.pdf"), Operation::default());
+    let mut cache = SyncTeXCache::default();
+    for (page, line) in [(3, 5), (2, 9), (1, 9), (2, 9)] {
+        let point = ipt(page, 60.0, 85.0, 792.0);
+        let (cached, _, entry) = cache.candidates_and_entry(&pdf, point, &op, None).unwrap();
+        assert_eq!(entry.forms.get(), Some(&[7].into()), "page {page}");
+        let streamed = inverse_candidates_from_reader(synctex.as_bytes(), point, true).unwrap();
+        assert_eq!(cached, streamed, "page {page}");
+        assert_eq!(cached[0].line, line, "page {page}");
+    }
+}
+
+#[test]
 fn same_line_text_over_graphics_keeps_its_word() {
     // Natural inner boxes overlap the next image, as in a scaled `\includegraphics`.
     let graphic = |line: u32, x: u32, leaf: String| {
@@ -3352,6 +3381,58 @@ fn forward_same_line_groups_keep_native_page_and_node_order() {
 }
 
 #[test]
+fn forward_selector_index_stays_in_delivered_candidates() {
+    // Page 1 has height but no width, so the compiler anchor is page 2 at index 1.
+    let (_dir, root) = temp_project(&[
+        ("doc.pdf", "pdf-v1"),
+        (
+            "doc.tex",
+            "\\begin{document}\nAmber Quill\n\\end{document}\n",
+        ),
+    ]);
+    let (pdf, tex) = (root.join("doc.pdf"), root.join("doc.tex"));
+    let thin = "[1,1:0,0:30000000,40000000,0\n\
+                (1,2:655360,6553600:0,655360,0\nx1,2:655360,6553600\n)\n]\n";
+    let sheets = [thin.to_owned(), text_sheet((1, 3), (1, 2))];
+    let sheets: Vec<_> = sheets.iter().map(String::as_str).collect();
+    fs::write(root.join("doc.synctex"), synctex_doc(&[&tex], &sheets)).unwrap();
+    let select = |column, index: Result<usize, &str>| {
+        let mut seen = None;
+        let forward = resolve_forward_with_selector(
+            &pdf,
+            &tex,
+            2,
+            column,
+            ForwardSource::default(),
+            |_, delivered, _, anchor| {
+                seen = Some((delivered.iter().map(|c| c.page).collect::<Vec<_>>(), anchor));
+                index.map_err(str::to_owned)
+            },
+        );
+        (forward, seen)
+    };
+    // Index 0 selects the delivered first candidate; without area it drops the word.
+    let (first, seen) = select(1, Ok(0));
+    assert_eq!(seen, Some((vec![1, 2], 1)));
+    let first = first.unwrap();
+    assert_eq!((first.page, first.width), (1, 0.0));
+    assert!(first.word.is_none() && first.warning.is_none());
+    // An index outside the delivered slice keeps the compiler anchor and its word.
+    for proposed in [2, 99, usize::MAX] {
+        let fallback = select(1, Ok(proposed)).0.unwrap();
+        assert_eq!(fallback.page, 2);
+        assert!(fallback.width > 0.0);
+        assert_eq!(fallback.word.unwrap().words, ["Amber", "Quill"]);
+    }
+    let error = select(1, Err("selector declined")).0.unwrap_err();
+    assert!(!is_forward_unavailable(&error));
+    assert_eq!(error.to_string(), "selector declined");
+    // Without a word hint the selector is not called.
+    let (anchor, seen) = select(6, Err("unused"));
+    assert_eq!((anchor.unwrap().page, seen), (2, None));
+}
+
+#[test]
 fn forward_word_uses_scalar_columns_and_rejects_commands_and_comments() {
     let line = "école \\emph{naïve} word % hidden";
     let hint = ForwardWord::at(line, 13).unwrap();
@@ -3409,6 +3490,89 @@ fn literal_forward_word_uses_utf8_boundaries_and_unicode_context() {
         assert!(request(text, byte).unwrap().word.is_none());
     }
     assert!(request(&"x".repeat(129), 0).unwrap().word.is_none());
+}
+
+#[test]
+fn forward_mask_sweep_matches_the_literal_window_on_every_cursor() {
+    let chunks = [
+        "ńe",
+        "\\label{}",
+        "\\label{müll}",
+        "\\textcolor{red}{wïb}",
+        "\\begin{flum}",
+        "\\includegraphics[width=3cm]{pif}",
+        "\\section<1>{qux}",
+        "´wüp",
+        "y\u{301}",
+    ];
+    for left in chunks {
+        for right in chunks {
+            let text = format!("zorp {left}{right} blep");
+            let hidden = nonprinting_source_ranges(&text);
+            assert!(hidden.windows(2).all(|w| w[0].end <= w[1].start));
+            assert!(hidden.iter().all(|r| text.get(r.clone()).is_some()));
+            let visible: Vec<_> = words(&text)
+                .into_iter()
+                .filter(|(start, _)| {
+                    !tex::has_unescaped_backslash_before(&text, *start)
+                        && !hidden.iter().any(|r| r.contains(start))
+                })
+                .collect();
+            for (i, (byte, _)) in text.char_indices().enumerate() {
+                let actual = ForwardWord::at(&text, i as u32 + 1);
+                assert!(actual.as_ref().is_none_or(ForwardWord::valid));
+                let tuple = |w: ForwardWord| (w.selected, w.words);
+                assert_eq!(
+                    actual.map(tuple),
+                    ForwardWord::from_tokens(&visible, byte).map(tuple)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn forward_word_accepts_tokens_led_by_a_spacing_diacritic() {
+    let line = "Flarp \u{00b4}blorf wuglet.";
+    let expected = |word: ForwardWord| {
+        assert_eq!(word.words, ["Flarp", "\u{00b4}blorf", "wuglet"]);
+        assert_eq!(word.selected, 0);
+    };
+    let (_dir, root) = temp_project(&[
+        ("doc.pdf", "pdf-v1"),
+        ("doc.tex", &format!("\\begin{{document}}\n{line}\n")),
+    ]);
+    let (pdf, tex) = (root.join("doc.pdf"), root.join("doc.tex"));
+    let sheet = text_sheet((1, 2), (1, 2));
+    fs::write(root.join("doc.synctex"), synctex_doc(&[&tex], &[&sheet])).unwrap();
+    expected(resolve_forward(&pdf, &tex, 2, 1).unwrap().word.unwrap());
+
+    let revision = PdfRevision::read(Path::new(file!())).unwrap();
+    let request = |word: serde_json::Value| {
+        parse_forward_request(
+            &serde_json::json!({
+                "pdf": "/literal.pdf", "revision": revision, "page": 1,
+                "h": 72, "v": 120, "width": 0, "height": 0, "word": word
+            })
+            .to_string(),
+        )
+    };
+    let literal = request(serde_json::json!({ "text": line, "byte_column": 0 }));
+    expected(literal.unwrap().word.unwrap());
+    for valid in ["\u{00b4}blorf", "blorf\u{00b4}", "e\u{301}\u{02d9}9"] {
+        assert!(request(serde_json::json!({ "words": [valid], "selected": 0 })).is_ok());
+    }
+    // Context words must still be single tokenizer words.
+    for invalid in [
+        "\u{00b4}",
+        "\u{00b4}\u{00b4}blorf",
+        "\u{00b4}-blorf",
+        "\u{301}blorf",
+        "blorf-",
+    ] {
+        let invalid = request(serde_json::json!({ "words": [invalid], "selected": 0 }));
+        assert!(invalid.is_err(), "{invalid:?}");
+    }
 }
 
 #[test]

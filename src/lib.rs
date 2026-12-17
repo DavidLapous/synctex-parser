@@ -1,14 +1,22 @@
 #![doc = include_str!("../README.md")]
 
+mod direct_sheet;
 mod math;
 mod parser;
+mod selectors;
+mod source_positions;
 mod symbols;
 #[cfg(test)]
 mod tests;
 mod tex;
 
 use parser::*;
+use selectors::{
+    QualifiedInverse, accepts_inverse_refinement, delivered_forward_candidate, forward_anchor,
+    same_source_position, select_inverse_target, set_inverse_position,
+};
 use serde::{Deserialize, Serialize};
+use source_positions::{apply_compiler_column, blank_source_words, compiler_source_line};
 use std::rc::Rc;
 use std::sync::{
     Arc,
@@ -26,7 +34,6 @@ use std::{
 };
 use tex::*;
 pub use tex::{is_spacing_diacritic, word_index_at, words};
-use unicode_normalization::char::is_combining_mark;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SearchRect {
@@ -286,18 +293,25 @@ pub struct ForwardWord {
     pub selected: usize,
 }
 
+// Both the word starts and the nonprinting spans arrive in source order.
+fn visible_start(hidden: &[std::ops::Range<usize>], cursor: &mut usize, start: usize) -> bool {
+    while *cursor < hidden.len() && hidden[*cursor].end <= start {
+        *cursor += 1;
+    }
+    *cursor == hidden.len() || start < hidden[*cursor].start
+}
+
 impl ForwardWord {
     fn at(text: &str, column: u32) -> Option<Self> {
         let text = source_line_text(text);
         let byte = text.char_indices().nth(column.checked_sub(1)? as usize)?.0;
         let hidden = nonprinting_source_ranges(text);
-        let words: Vec<_> = words(text)
-            .into_iter()
-            .filter(|(start, _)| {
-                !tex::has_unescaped_backslash_before(text, *start)
-                    && !hidden.iter().any(|range| range.contains(start))
-            })
-            .collect();
+        let mut words = words(text);
+        let mut cursor = 0;
+        words.retain(|(start, _)| {
+            !tex::has_unescaped_backslash_before(text, *start)
+                && visible_start(&hidden, &mut cursor, *start)
+        });
         Self::from_tokens(&words, byte)
     }
 
@@ -323,11 +337,10 @@ impl ForwardWord {
         self.words.len() <= 7
             && self.selected < self.words.len()
             && self.words.iter().all(|word| {
-                word.len() <= 128
-                    && word.chars().next().is_some_and(char::is_alphanumeric)
-                    && word.chars().all(|ch| {
-                        ch.is_alphanumeric() || is_combining_mark(ch) || is_spacing_diacritic(ch)
-                    })
+                (1..=128).contains(&word.len())
+                    && word
+                        .char_indices()
+                        .all(|(at, ch)| tex::is_word_char(ch, at > 0, &word[at + ch.len_utf8()..]))
             })
     }
 }
@@ -476,6 +489,12 @@ pub fn is_forward_unavailable(error: &io::Error) -> bool {
         .is_some_and(|error| error.is::<ForwardUnavailable>())
 }
 
+/// Forward search from a source position to compiler geometry.
+///
+/// With a saved-source word hint, `select_line_candidate` receives the canonical PDF,
+/// the delivered compiler candidates, the hint, and the compiler anchor's index in that
+/// slice. It returns an index into the same slice. An index past its end keeps the
+/// anchor, and an error is returned unchanged. Without a hint it is not called.
 pub fn resolve_forward_with_selector(
     pdf: &Path,
     file: &Path,
@@ -486,8 +505,8 @@ pub fn resolve_forward_with_selector(
         &Path,
         &[ForwardCandidate],
         &ForwardWord,
-        ForwardCandidate,
-    ) -> Result<ForwardCandidate, String>,
+        usize,
+    ) -> Result<usize, String>,
 ) -> io::Result<ForwardRequest> {
     if line == 0 || column == 0 {
         return Err(io::Error::other("source line and column must be positive"));
@@ -596,12 +615,12 @@ pub fn resolve_forward_with_selector(
         build_directory,
     )?;
     let line_candidate = |hint: Option<&ForwardWord>| {
-        let anchor = best_guess_forward_candidate(&candidates)?;
+        let anchor = forward_anchor_index(&candidates)?;
         match hint {
-            Some(hint) => {
-                select_line_candidate(&pdf, &candidates, hint, anchor).map_err(io::Error::other)
-            }
-            None => Ok(anchor),
+            Some(hint) => select_line_candidate(&pdf, &candidates, hint, anchor)
+                .map(|proposed| *delivered_forward_candidate(&candidates, proposed, anchor))
+                .map_err(io::Error::other),
+            None => Ok(candidates[anchor]),
         }
     };
     let (selected, word) = if context.anchor_only || warning.is_some() {
@@ -659,26 +678,17 @@ pub fn resolve_forward_with_selector(
     Ok(result)
 }
 
+fn forward_anchor_index(candidates: &[ForwardCandidate]) -> io::Result<usize> {
+    // Preserve compiler order within each extent rank.
+    forward_anchor(candidates).ok_or_else(|| {
+        io::Error::other(ForwardUnavailable(
+            "synctex view returned no usable compiler anchor geometry",
+        ))
+    })
+}
+
 fn best_guess_forward_candidate(candidates: &[ForwardCandidate]) -> io::Result<ForwardCandidate> {
-    // SyncTeX orders results by its nearest source anchor. Preserve that order,
-    // skipping zero-height pre-display boxes and empty geometry.
-    candidates
-        .iter()
-        .find(|candidate| {
-            candidate.rect.right > candidate.rect.left && candidate.rect.bottom > candidate.rect.top
-        })
-        .or_else(|| {
-            candidates.iter().find(|candidate| {
-                candidate.rect.right > candidate.rect.left
-                    || candidate.rect.bottom > candidate.rect.top
-            })
-        })
-        .copied()
-        .ok_or_else(|| {
-            io::Error::other(ForwardUnavailable(
-                "synctex view returned no usable compiler anchor geometry",
-            ))
-        })
+    forward_anchor_index(candidates).map(|index| candidates[index])
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -698,6 +708,71 @@ pub fn resolve_inverse(
     best_guess: bool,
 ) -> io::Result<InverseResolution> {
     resolve_inverse_with_cache(pdf, point, word, radius, operation, best_guess, None)
+}
+
+/// A SyncTeX `x` marker whose position is exactly the queried cell. See [`resolve_inverse_direct`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DirectOccurrence {
+    /// The requested sheet.
+    pub page: u32,
+    /// The marker's index in the parse's node arena. It distinguishes occurrences that share a
+    /// source position. Compare it only within the same sidecar bytes, page and parser version.
+    pub occurrence: usize,
+    /// The marker's effective input tag.
+    pub input_tag: u32,
+    /// The latest `Input:` spelling for `input_tag`, trimmed. Aliases of one file stay distinct.
+    pub file: String,
+    /// The marker's effective one-based compiler line.
+    pub line: u32,
+    /// The marker's compiler column when it exceeds 1, as in ranked inverse search. Nothing is
+    /// claimed about its unit or about the original source column.
+    pub compiler_column: Option<usize>,
+}
+
+/// Every SyncTeX `x` marker at the exact scaled-point cell of `point`, in sidecar order.
+///
+/// `point.x` is the absolute PDF x coordinate. `point.y_from_top` is the distance down from the
+/// original unrotated paper height. Both use PDF points before any viewer crop or rotation.
+/// The cell subtracts the sidecar offset and divides by its unit in `f64`, then truncates toward
+/// zero, as ranked inverse search does. A point outside the scaled-point range is an error on
+/// an existing sheet. Some raw marker cells cannot be represented by the `f32` input coordinates.
+///
+/// The sidecar is the one ranked inverse search finds for `pdf`, and both files must keep their
+/// revision for the whole query. Only markers on the requested sheet can match. The marker must
+/// have a horizontal-box parent and its parsed position must equal the cell. The cell must also
+/// lie within the parent's visible extent, edges included. The source is the effective parsed
+/// link, including any relinking done during parsing. The link needs a positive line and a
+/// nonblank latest `Input:` declaration.
+///
+/// The result is empty when no marker matches or the sidecar has no sheet for the page. A
+/// sidecar with two sheets for the requested page is rejected. Markers in forms or their
+/// references and in vertical boxes, other records, and anchors that are only nearby are not
+/// reported. Results are neither ranked, deduplicated, truncated, refined to a word or glyph,
+/// nor remapped from generated inputs.
+pub fn resolve_inverse_direct(
+    pdf: &Path,
+    point: InversePoint,
+    operation: &Operation,
+) -> io::Result<Vec<DirectOccurrence>> {
+    operation.check()?;
+    parser::validate_inverse_point(point)?;
+    let pdf = std::path::absolute(pdf)?;
+    let build_directory = resolve_build_directory(None);
+    let build_directory = build_directory.as_deref();
+    drop(open_regular(&pdf)?);
+    let revision = DocumentRevision::read_resolved(&pdf, build_directory)?;
+    let (reader, _) = open_synctex_with_path_in(&pdf, build_directory)?;
+    let parsed = parser::parse_synctex_document_with_options(
+        reader,
+        true,
+        Some(point.page),
+        Some(operation),
+    )?;
+    operation.check()?;
+    let occurrences = parser::direct_occurrences_in_doc(&parsed, point)?;
+    revision.check_resolved(&pdf, build_directory)?;
+    operation.check()?;
+    Ok(occurrences)
 }
 
 /// `(page, generated, working directory, strict input resolution)`: both
@@ -731,6 +806,7 @@ struct CachedSyncTeX {
     sidecar_dir: Option<PathBuf>,
     /// The decoded sidecar, so a newly clicked page parses without decompressing again.
     raw: Vec<u8>,
+    forms: parser::SidecarForms,
     /// Single-sheet parses, each carrying the source provenance of its sheet.
     pages: std::collections::HashMap<u32, parser::ParsedSynctex>,
     structural_maps: StructuralMaps,
@@ -775,6 +851,7 @@ impl SyncTeXCache {
                 companion,
                 sidecar_dir,
                 raw,
+                forms: parser::SidecarForms::new(),
                 pages: std::collections::HashMap::new(),
                 structural_maps: std::collections::HashMap::new(),
             });
@@ -786,11 +863,11 @@ impl SyncTeXCache {
         }
         let entry = self.entry.as_mut().expect("cache entry initialized");
         if !entry.pages.contains_key(&point.page) {
-            let parsed = parser::parse_synctex_document_with_options(
-                std::io::Cursor::new(&entry.raw),
-                true,
-                Some(point.page),
-                Some(operation),
+            let parsed = parser::parse_cached_synctex_sheet(
+                &entry.raw,
+                &entry.forms,
+                point.page,
+                operation,
             )?;
             operation.check()?;
             if entry.pages.len() >= 32 {
@@ -913,10 +990,6 @@ fn resolve_inverse_resolved(
     }
     operation.check()?;
     Ok(result)
-}
-
-fn same_source_position(a: &SourceLocation, b: &SourceLocation) -> bool {
-    Path::new(&a.file) == Path::new(&b.file) && a.line == b.line && a.byte_column == b.byte_column
 }
 
 #[derive(Default)]
@@ -1126,43 +1199,16 @@ impl<'a> InverseQuery<'a> {
             resolutions.push(self.resolve_target(target, scope)?);
         }
         operation.check()?;
-        let mut supported = resolutions
-            .iter()
-            .enumerate()
-            .filter(|(_, (result, _, _))| result.location.precise);
-        let mut ambiguous = None;
-        let selected = if let Some((index, (first, _, _))) = supported.next() {
-            if supported
-                .any(|(_, (other, _, _))| !same_source_position(&first.location, &other.location))
-            {
-                ambiguous = Some("ambiguous inverse search: multiple precise source locations");
-            } else if resolutions.iter().any(|(other, _, word_tied)| {
-                *word_tied && !same_source_position(&first.location, &other.location)
-            }) {
-                // An anchor with tied words is unresolved, unlike one with no matching word.
-                ambiguous = Some("ambiguous inverse search: tied words oppose a precise location");
-            }
-            index
-        } else {
-            if resolutions[1..].iter().any(|(other, _, _)| {
-                !same_source_position(&resolutions[0].0.location, &other.location)
-            }) {
-                ambiguous = Some("ambiguous inverse search: multiple coarse source anchors");
-            }
-            0
-        };
-        if let Some(reason) = ambiguous
-            && !best_guess
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                InverseFailure::Ambiguous(reason),
-            ));
-        }
-        // The executable's first result is its nearest compiler anchor. Explicit
-        // best-guess mode cannot turn an ambiguous word refinement into precision.
-        let (mut chosen, raw, _) =
-            resolutions.swap_remove(if ambiguous.is_some() { 0 } else { selected });
+        let (selected, ambiguous) =
+            select_inverse_target(&resolutions, best_guess).map_err(|reason| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    InverseFailure::Ambiguous(reason.message()),
+                )
+            })?;
+        // Best-guess ambiguity takes the first compiler anchor.
+        let (mut chosen, raw, _) = resolutions.swap_remove(selected);
+        let ambiguous = ambiguous.map(selectors::InverseAmbiguity::message);
         let mut warnings = std::collections::BTreeSet::new();
         if let Some(reason) = ambiguous {
             if let Some(raw) = raw {
@@ -1303,7 +1349,7 @@ impl<'a> InverseQuery<'a> {
         &mut self,
         target: RawInverseCandidate,
         scope: QueryAnalysisScope<'q>,
-    ) -> io::Result<(InverseResolution, Option<SourceLocation>, bool)>
+    ) -> io::Result<QualifiedInverse>
     where
         'a: 'q,
     {
@@ -1545,7 +1591,7 @@ impl<'a> InverseQuery<'a> {
         anchor: InverseAnchor,
         mut source: Rc<String>,
         scope: QueryAnalysisScope<'q>,
-    ) -> io::Result<(InverseResolution, Option<SourceLocation>, bool)>
+    ) -> io::Result<QualifiedInverse>
     where
         'a: 'q,
     {
@@ -1933,17 +1979,20 @@ impl<'a> InverseQuery<'a> {
                     column_char as u32,
                     &source_index,
                 );
-                if anchor.as_ref().is_some_and(|anchor| {
-                    target.file == anchor.file
-                        && (line == anchor.line
-                            || compiler_line == anchor.line
-                            || refine_graphics.is_some())
-                }) {
-                    target.line = line;
-                    target.byte_column = byte;
-                    target.column = prefix.encode_utf16().count() + 1;
-                    target.column_char = column_char;
-                    target.precise = true;
+                if accepts_inverse_refinement(
+                    &target,
+                    anchor.as_ref(),
+                    line,
+                    compiler_line,
+                    refine_graphics.is_some(),
+                ) {
+                    set_inverse_position(
+                        &mut target,
+                        line,
+                        byte,
+                        prefix.encode_utf16().count() + 1,
+                        column_char,
+                    );
                 } else if let Some(anchor) = &anchor {
                     target = anchor.clone();
                 }
@@ -1988,25 +2037,6 @@ fn scoped_word_outcome(
     }
 }
 
-/// Removes words from ordered spans while keeping byte offsets and TeX delimiters.
-fn blank_source_words(source: &str, spans: &[std::ops::Range<usize>]) -> String {
-    let mut blanked = String::with_capacity(source.len());
-    let mut at = 0;
-    for span in spans {
-        blanked.push_str(&source[at..span.start]);
-        for ch in source[span.clone()].chars() {
-            if ch.is_alphanumeric() {
-                blanked.extend(std::iter::repeat_n(' ', ch.len_utf8()));
-            } else {
-                blanked.push(ch);
-            }
-        }
-        at = span.end;
-    }
-    blanked.push_str(&source[at..]);
-    blanked
-}
-
 fn source_word_compiler_line_with_index(
     source: &str,
     line: u32,
@@ -2043,8 +2073,7 @@ fn collected_closing_line(
 }
 
 fn validate_source_line(source: &str, line: u32) -> io::Result<&str> {
-    line.checked_sub(1)
-        .and_then(|index| source.lines().nth(index as usize))
+    compiler_source_line(source, line)
         .ok_or_else(|| io::Error::other(format!("source line {line} is out of range")))
 }
 
@@ -2053,18 +2082,16 @@ fn validate_inverse_source_line<'a>(
     line: u32,
     file: &Path,
 ) -> io::Result<&'a str> {
-    line.checked_sub(1)
-        .and_then(|index| source.lines().nth(index as usize))
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                InverseFailure::InvalidSourceAnchor {
-                    file: file.to_owned(),
-                    line,
-                    available: source.lines().count(),
-                },
-            )
-        })
+    compiler_source_line(source, line).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            InverseFailure::InvalidSourceAnchor {
+                file: file.to_owned(),
+                line,
+                available: source.lines().count(),
+            },
+        )
+    })
 }
 
 pub(crate) fn validate_forward_source_position(
@@ -3018,24 +3045,4 @@ pub(crate) struct RawInverseCandidate {
     pub line: u32,
     pub compiler_column: Option<usize>,
     pub graphics: Option<GraphicsHit>,
-}
-
-pub(crate) fn apply_compiler_column(
-    target: &mut SourceLocation,
-    text: &str,
-    compiler_column: usize,
-) {
-    if compiler_column > 1
-        && let Some(prefix) = text.get(..compiler_column - 1).or_else(|| {
-            let end = text
-                .char_indices()
-                .nth(compiler_column - 1)
-                .map_or(text.len(), |(idx, _)| idx);
-            (compiler_column - 1 <= text.chars().count()).then_some(&text[..end])
-        })
-    {
-        target.byte_column = prefix.len();
-        target.column = prefix.encode_utf16().count() + 1;
-        target.column_char = prefix.chars().count() + 1;
-    }
 }

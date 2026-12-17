@@ -1,4 +1,6 @@
 use crate::math::{self, MacroTable};
+use crate::source_positions::merge_hidden_ranges;
+pub(crate) use crate::source_positions::{LineIndex, contains_byte};
 use crate::validate_forward_source_position;
 use std::ops::Range;
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
@@ -849,6 +851,14 @@ pub fn is_spacing_diacritic(ch: char) -> bool {
     )
 }
 
+/// Whether `ch`, followed by `rest`, starts or (`in_word`) continues a prose word.
+pub(crate) fn is_word_char(ch: char, in_word: bool, rest: &str) -> bool {
+    ch.is_alphanumeric()
+        || in_word && is_combining_mark(ch)
+        || is_spacing_diacritic(ch)
+            && (in_word || rest.chars().next().is_some_and(char::is_alphanumeric))
+}
+
 pub fn words(text: &str) -> Vec<(usize, &str)> {
     let mut result = Vec::new();
     let mut start = None;
@@ -856,13 +866,8 @@ pub fn words(text: &str) -> Vec<(usize, &str)> {
         .char_indices()
         .chain(std::iter::once((text.len(), ' ')))
     {
-        let attached_spacing = is_spacing_diacritic(ch)
-            && (start.is_some()
-                || text
-                    .get(index + ch.len_utf8()..)
-                    .and_then(|rest| rest.chars().next())
-                    .is_some_and(char::is_alphanumeric));
-        if ch.is_alphanumeric() || start.is_some() && is_combining_mark(ch) || attached_spacing {
+        let rest = text.get(index + ch.len_utf8()..).unwrap_or_default();
+        if is_word_char(ch, start.is_some(), rest) {
             start.get_or_insert(index);
         } else if let Some(start) = start.take() {
             result.push((start, &text[start..index]));
@@ -971,13 +976,7 @@ fn source_words(text: &str) -> Vec<(usize, usize, String)> {
             continue;
         }
         let ch = text[index..].chars().next().unwrap();
-        let attached_spacing = is_spacing_diacritic(ch)
-            && (start.is_some()
-                || text
-                    .get(index + ch.len_utf8()..)
-                    .and_then(|rest| rest.chars().next())
-                    .is_some_and(char::is_alphanumeric));
-        if ch.is_alphanumeric() || start.is_some() && is_combining_mark(ch) || attached_spacing {
+        if is_word_char(ch, start.is_some(), &text[index + ch.len_utf8()..]) {
             start.get_or_insert(index);
             word.push(ch);
         } else if let Some(start) = start.take() {
@@ -1062,46 +1061,6 @@ impl WordOutcome {
 pub(crate) enum WordLocationMode {
     Strict,
     Guess,
-}
-
-/// Byte offsets of each source line start, shared by every line/byte lookup.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct LineIndex(Vec<usize>);
-
-impl LineIndex {
-    pub(crate) fn new(source: &str) -> Self {
-        Self(
-            std::iter::once(0)
-                .chain(source.match_indices('\n').map(|(i, _)| i + 1))
-                .collect(),
-        )
-    }
-
-    /// Zero-based row containing `byte`.
-    pub(crate) fn row_of(&self, byte: usize) -> usize {
-        self.0
-            .partition_point(|&start| start <= byte)
-            .saturating_sub(1)
-    }
-
-    /// Zero-based row and byte column of `byte`.
-    pub(crate) fn line_col(&self, byte: usize) -> (usize, usize) {
-        let row = self.row_of(byte);
-        (row, byte - self.0.get(row).copied().unwrap_or(0))
-    }
-
-    /// Byte of a zero-based row start, clamped to `len` past the last row.
-    pub(crate) fn row_start(&self, row: usize, len: usize) -> usize {
-        self.0.get(row).copied().unwrap_or(len)
-    }
-}
-
-impl std::ops::Deref for LineIndex {
-    type Target = [usize];
-
-    fn deref(&self) -> &[usize] {
-        &self.0
-    }
 }
 
 pub(crate) type Span = (usize, Range<usize>, Option<Range<usize>>);
@@ -2091,26 +2050,6 @@ pub(super) fn known_formatting_switch(name: &str) -> bool {
             "tiny" | "scriptsize" | "footnotesize" | "small" | "normalsize" | "large" | "Large"
             | "LARGE" | "huge" | "Huge"
         )
-}
-
-/// Whether `byte` lies in one of the sorted, disjoint `ranges`.
-pub(crate) fn contains_byte(ranges: &[Range<usize>], byte: usize) -> bool {
-    let index = ranges.partition_point(|range| range.start <= byte);
-    index > 0 && ranges[index - 1].contains(&byte)
-}
-
-fn merge_hidden_ranges(ranges: &mut Vec<Range<usize>>) {
-    ranges.sort_unstable_by_key(|range| (range.start, range.end));
-    let mut count = 0;
-    for index in 0..ranges.len() {
-        if count > 0 && ranges[index].start <= ranges[count - 1].end {
-            ranges[count - 1].end = ranges[count - 1].end.max(ranges[index].end);
-        } else {
-            ranges[count] = ranges[index].clone();
-            count += 1;
-        }
-    }
-    ranges.truncate(count);
 }
 
 /// `(hidden, opaque)` for the lines or execution scope: hidden merges the

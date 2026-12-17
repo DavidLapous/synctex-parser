@@ -1,4 +1,6 @@
 use super::*;
+use crate::direct_sheet::{DirectRecord, Point, supports_point};
+use std::borrow::Cow;
 
 #[derive(Clone)]
 struct ForwardNode {
@@ -300,6 +302,36 @@ pub(crate) fn read_remaining_rows(
     }
 }
 
+enum FormRow {
+    Define(u32),
+    Skip,
+    Other,
+}
+
+fn form_tag(bytes: &[u8]) -> Option<u32> {
+    let (tag, _) = parse_synctex_int_prefix(std::str::from_utf8(bytes).ok()?)?;
+    tag.try_into().ok()
+}
+
+// The lookahead and parser must agree even on definitions nested inside an ignored one.
+fn form_row(row: &[u8], depth: &mut usize, known: impl Fn(u32) -> bool) -> FormRow {
+    let first = row.first().copied();
+    if first == Some(b'<') {
+        if *depth == 0 {
+            match form_tag(&row[1..]) {
+                Some(tag) if !known(tag) => return FormRow::Define(tag),
+                _ => {}
+            }
+        }
+        *depth += 1;
+    } else if *depth == 0 {
+        return FormRow::Other;
+    } else if first == Some(b'>') {
+        *depth -= 1;
+    }
+    FormRow::Skip
+}
+
 /// The form tags the row loop will register when it reads `rows`. It skips the whole body of a
 /// duplicate or malformed definition, so nothing nested inside one counts.
 fn forms_defined_in(
@@ -315,21 +347,10 @@ fn forms_defined_in(
         {
             op.check()?;
         }
-        match row.first() {
-            Some(b'<') if ignored_depth > 0 => ignored_depth += 1,
-            Some(b'>') if ignored_depth > 0 => ignored_depth -= 1,
-            Some(b'<') => {
-                let tag = std::str::from_utf8(&row[1..])
-                    .ok()
-                    .and_then(parse_synctex_int_prefix)
-                    .and_then(|(tag, _)| u32::try_from(tag).ok())
-                    .filter(|tag| !registered.contains_key(tag));
-                match tag {
-                    Some(tag) if defined.insert(tag) => {}
-                    _ => ignored_depth = 1,
-                }
-            }
-            _ => {}
+        if let FormRow::Define(tag) = form_row(row, &mut ignored_depth, |tag| {
+            registered.contains_key(&tag) || defined.contains(&tag)
+        }) {
+            defined.insert(tag);
         }
     }
     Ok(defined)
@@ -766,6 +787,43 @@ pub(crate) fn parse_synctex_document_with_options(
     target_page: Option<u32>,
     operation: Option<&Operation>,
 ) -> io::Result<ParsedSynctex> {
+    parse_synctex_rows(reader, fix_cross_file_tags, target_page, operation, None)
+}
+
+/// The form tags a whole decoded sidecar defines, derived at most once across its page parses.
+pub(crate) type SidecarForms = std::cell::OnceCell<std::collections::HashSet<u32>>;
+
+/// One sheet of a cached decoded sidecar, reading its bytes in place.
+pub(crate) fn parse_cached_synctex_sheet(
+    raw: &[u8],
+    forms: &SidecarForms,
+    page: u32,
+    operation: &Operation,
+) -> io::Result<ParsedSynctex> {
+    parse_synctex_rows(raw, true, Some(page), Some(operation), Some((raw, forms)))
+}
+
+/// Rows register forms as [`forms_defined_in`] counts them, so a whole sidecar's forms are those a
+/// parse registered so far together with those it registers later.
+fn whole_sidecar_forms<'a>(
+    raw: &[u8],
+    forms: &'a SidecarForms,
+    operation: Option<&Operation>,
+) -> io::Result<&'a std::collections::HashSet<u32>> {
+    if let Some(forms) = forms.get() {
+        return Ok(forms);
+    }
+    let defined = forms_defined_in(raw, &std::collections::HashMap::new(), operation)?;
+    Ok(forms.get_or_init(|| defined))
+}
+
+fn parse_synctex_rows(
+    reader: impl BufRead,
+    fix_cross_file_tags: bool,
+    target_page: Option<u32>,
+    operation: Option<&Operation>,
+    sidecar_forms: Option<(&[u8], &SidecarForms)>,
+) -> io::Result<ParsedSynctex> {
     let mut reader = reader.take(MAX_SYNCTEX_BYTES as u64 + 1);
     let track_friends = target_page.is_none();
     let mut provenance = target_page.map(SourceProvenance::new);
@@ -787,7 +845,8 @@ pub(crate) fn parse_synctex_document_with_options(
     let mut sheets = std::collections::BTreeMap::<u32, usize>::new();
     let mut sheet_list = Vec::<SheetEntry>::new();
     let mut forms = std::collections::HashMap::<u32, usize>::new();
-    // `(ref, parent, page, sheet, form tag, h, v)`; references inside forms resolve first.
+    // (child slot, parent, page, sheet, form tag, h, v). Expand references inside forms first.
+    // Children are appended during parsing; expansion replaces slots without shifting siblings.
     let mut ref_in_form = Vec::<(usize, usize, u32, Option<usize>, u32, i64, i64)>::new();
     let mut ref_in_sheet = Vec::new();
 
@@ -880,7 +939,7 @@ pub(crate) fn parse_synctex_document_with_options(
     };
 
     let mut row = String::new();
-    let mut later_forms = None::<std::collections::HashSet<u32>>;
+    let mut later_forms = None::<Cow<std::collections::HashSet<u32>>>;
     let mut buffered_rows = None::<io::Cursor<Vec<u8>>>;
     let mut bytes_read = 0usize;
     let mut line_count = 0usize;
@@ -908,16 +967,28 @@ pub(crate) fn parse_synctex_document_with_options(
             return Err(io::Error::other("SyncTeX source map exceeds 128 MiB"));
         }
         let trimmed = row.trim_end_matches(['\r', '\n']);
-        if ignored_form_depth > 0 {
-            if trimmed.starts_with('<') {
-                ignored_form_depth += 1;
-            } else if trimmed.starts_with('>') {
-                ignored_form_depth -= 1;
-            }
-            continue;
-        }
-        if let Some(provenance) = provenance.as_mut() {
+        if ignored_form_depth == 0
+            && let Some(provenance) = provenance.as_mut()
+        {
             provenance.observe(trimmed, line_count);
+        }
+        match form_row(trimmed.as_bytes(), &mut ignored_form_depth, |tag| {
+            forms.contains_key(&tag)
+        }) {
+            FormRow::Skip => continue,
+            FormRow::Define(tag) => {
+                if nodes.len() >= MAX_FORWARD_NODES || form_stack.len() >= MAX_BOX_DEPTH {
+                    return Err(io::Error::other("SyncTeX form nesting exceeds limit"));
+                }
+                let root = nodes.len();
+                nodes.push(ForwardNode::new(b'<', 0, parent, tag, 0, 0, [0; 5]));
+                forms.insert(tag, root);
+                form_stack.push(root);
+                parent = Some(root);
+                (last_k, last_g) = (None, None);
+                continue;
+            }
+            FormRow::Other => {}
         }
         if trimmed.starts_with("SyncTeX Version:") {
             saw_preamble = true;
@@ -1017,23 +1088,6 @@ pub(crate) fn parse_synctex_document_with_options(
             parent = None;
             x_stack.clear();
             (last_k, last_g) = (None, None);
-        } else if let Some(tag_str) = trimmed.strip_prefix('<') {
-            if let Some((tag, _)) = parse_synctex_int_prefix(tag_str)
-                && let Ok(tag) = u32::try_from(tag)
-                && !forms.contains_key(&tag)
-            {
-                if nodes.len() >= MAX_FORWARD_NODES || form_stack.len() >= MAX_BOX_DEPTH {
-                    return Err(io::Error::other("SyncTeX form nesting exceeds limit"));
-                }
-                let root = nodes.len();
-                nodes.push(ForwardNode::new(b'<', 0, parent, tag, 0, 0, [0; 5]));
-                forms.insert(tag, root);
-                form_stack.push(root);
-                parent = Some(root);
-                (last_k, last_g) = (None, None);
-            } else {
-                ignored_form_depth = 1;
-            }
         } else if trimmed.starts_with('>') && !form_stack.is_empty() {
             let form_root = form_stack.pop().unwrap();
             if parent != Some(form_root) {
@@ -1286,10 +1340,21 @@ pub(crate) fn parse_synctex_document_with_options(
                             let mut defined = forms.contains_key(&ftag);
                             if !defined {
                                 if later_forms.is_none() {
-                                    let rows =
-                                        read_remaining_rows(&mut reader, bytes_read, operation)?;
-                                    later_forms = Some(forms_defined_in(&rows, &forms, operation)?);
-                                    buffered_rows = Some(io::Cursor::new(rows));
+                                    later_forms = Some(match sidecar_forms {
+                                        Some((raw, all)) => {
+                                            Cow::Borrowed(whole_sidecar_forms(raw, all, operation)?)
+                                        }
+                                        None => {
+                                            let rows = read_remaining_rows(
+                                                &mut reader,
+                                                bytes_read,
+                                                operation,
+                                            )?;
+                                            let later = forms_defined_in(&rows, &forms, operation)?;
+                                            buffered_rows = Some(io::Cursor::new(rows));
+                                            Cow::Owned(later)
+                                        }
+                                    });
                                 }
                                 defined = later_forms
                                     .as_ref()
@@ -1301,13 +1366,14 @@ pub(crate) fn parse_synctex_document_with_options(
                             let ref_idx = nodes.len();
                             let coords = [fx, fy, 0, 0, 0];
                             nodes.push(ForwardNode::new(b'f', page, parent, 0, 0, 0, coords));
+                            let slot = nodes[p_idx].children.len();
                             nodes[p_idx].children.push(ref_idx);
                             let (refs, sheet) = if in_form {
                                 (&mut ref_in_form, None)
                             } else {
                                 (&mut ref_in_sheet, current_sheet_idx)
                             };
-                            refs.push((ref_idx, p_idx, page, sheet, ftag, fx, fy));
+                            refs.push((slot, p_idx, page, sheet, ftag, fx, fy));
                         }
                         (last_k, last_g) = (None, None);
                     }
@@ -1340,16 +1406,13 @@ pub(crate) fn parse_synctex_document_with_options(
         );
     }
     let form_refs = ref_in_form.iter().map(|r| (r, false));
-    for (&(ref_idx, p_idx, page, sheet_idx, ftag, fx, fy), in_sheet) in
+    for (&(slot, p_idx, page, sheet_idx, ftag, fx, fy), in_sheet) in
         form_refs.chain(ref_in_sheet.iter().map(|r| (r, true)))
     {
         if let Some(op) = operation {
             op.check()?;
         }
-        let Some(&form_root) = forms.get(&ftag) else {
-            nodes[p_idx].children.retain(|&c| c != ref_idx);
-            continue;
-        };
+        let form_root = forms[&ftag];
         let target = nodes[form_root]
             .children
             .first()
@@ -1369,9 +1432,7 @@ pub(crate) fn parse_synctex_document_with_options(
             &mut reg,
             &mut hboxes,
         )?;
-        if let Some(pos) = nodes[p_idx].children.iter().position(|&c| c == ref_idx) {
-            nodes[p_idx].children[pos] = proxy;
-        }
+        nodes[p_idx].children[slot] = proxy;
     }
 
     let base_unit = (pre_unit as f64) / 65781.76;
@@ -1593,12 +1654,13 @@ pub(crate) fn forward_candidates_from_reader_in(
                             ));
                         }
                         let hint = lookup.page_hint.unwrap_or(0);
-                        let mut ordered = vec![sorted_pages[0].clone()];
-                        let mut best_match = ordered[0].0;
-                        for sib in sorted_pages.into_iter().skip(1) {
-                            if sib.0.abs_diff(hint) < best_match.abs_diff(hint) {
-                                best_match = sib.0;
-                                ordered.insert(0, sib);
+                        // SyncTeX moves each strictly closer page to the front, others behind it.
+                        let mut sorted_pages = sorted_pages.into_iter();
+                        let mut ordered =
+                            std::collections::VecDeque::from_iter(sorted_pages.next());
+                        for sib in sorted_pages {
+                            if sib.0.abs_diff(hint) < ordered[0].0.abs_diff(hint) {
+                                ordered.push_front(sib);
                             } else {
                                 ordered.insert(1, sib);
                             }
@@ -1819,12 +1881,7 @@ pub(crate) fn forward_geometry_valid(page: u32, h: f32, v: f32, width: f32, heig
 }
 
 pub(crate) fn validate_inverse_point(point: InversePoint) -> io::Result<()> {
-    if point.page > 0
-        && point.x.is_finite()
-        && point.y_from_top.is_finite()
-        && point.page_height_pt.is_finite()
-        && point.page_height_pt > 0.0
-    {
+    if crate::selectors::valid_inverse_point(point) {
         Ok(())
     } else {
         Err(invalid_input("invalid SyncTeX inverse query point"))
@@ -2041,14 +2098,9 @@ fn sheet_graphics_boxes(
     out
 }
 
-/// Callers check `point` with [`validate_inverse_point`] before opening the sidecar.
-pub(crate) fn inverse_candidates_in_doc(
-    parsed: &ParsedSynctex,
-    point: InversePoint,
-) -> io::Result<Vec<RawInverseCandidate>> {
-    let Some(sheet) = parsed.sheet_list.iter().find(|s| s.page == point.page) else {
-        return Ok(Vec::new());
-    };
+/// The scaled-point cell of `point`: the sidecar's offset and unit applied in `f64`, then each
+/// finite coordinate within the `i32` range truncated toward zero.
+fn quantized_point(parsed: &ParsedSynctex, point: InversePoint) -> io::Result<(i64, i64)> {
     let raw_h = (f64::from(point.x) - parsed.x_off) / parsed.unit;
     let raw_v = (f64::from(point.y_from_top) - parsed.y_off) / parsed.unit;
     if !raw_h.is_finite()
@@ -2062,8 +2114,18 @@ pub(crate) fn inverse_candidates_in_doc(
             "SyncTeX inverse query point out of scaled-point range",
         ));
     }
-    let hit_h = i64::from(raw_h as i32);
-    let hit_v = i64::from(raw_v as i32);
+    Ok((i64::from(raw_h as i32), i64::from(raw_v as i32)))
+}
+
+/// Callers check `point` with [`validate_inverse_point`] before opening the sidecar.
+pub(crate) fn inverse_candidates_in_doc(
+    parsed: &ParsedSynctex,
+    point: InversePoint,
+) -> io::Result<Vec<RawInverseCandidate>> {
+    let Some(sheet) = parsed.sheet_list.iter().find(|s| s.page == point.page) else {
+        return Ok(Vec::new());
+    };
+    let (hit_h, hit_v) = quantized_point(parsed, point)?;
     let nodes = &parsed.nodes;
 
     // A form proxy carries no data of its own.
@@ -2498,3 +2560,89 @@ pub(crate) fn inverse_candidates_in_doc(
     }
     Ok(results)
 }
+
+/// The evidence a direct record carries through the verified projection.
+#[derive(Clone, Copy)]
+struct DirectEvidence {
+    occurrence: usize,
+    /// The latest `Input:` declaration of the marker's tag, as an index into `inputs`.
+    input: usize,
+    line: u32,
+    compiler_column: Option<usize>,
+}
+
+/// The direct markers of the requested sheet at the exact scaled-point cell of `point`, in arena
+/// order. Callers check `point` with [`validate_inverse_point`] before opening the sidecar.
+pub(crate) fn direct_occurrences_in_doc(
+    parsed: &ParsedSynctex,
+    point: InversePoint,
+) -> io::Result<Vec<DirectOccurrence>> {
+    let mut sheets = parsed.sheet_list.iter().filter(|s| s.page == point.page);
+    let Some(sheet) = sheets.next() else {
+        return Ok(Vec::new());
+    };
+    // Nodes record only their page number, so two sheets of one page cannot be told apart.
+    if sheets.next().is_some() {
+        return Err(invalid_data(
+            "duplicate SyncTeX sheet for the requested page",
+        ));
+    }
+    let (h, v) = quantized_point(parsed, point)?;
+    let nodes = &parsed.nodes;
+    // Later declarations replace earlier ones, a blank spelling included.
+    let mut latest = std::collections::HashMap::new();
+    for (input, (tag, _)) in parsed.inputs.iter().enumerate() {
+        latest.insert(*tag, input);
+    }
+    let point = Point { h, v };
+    Ok(nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(occurrence, marker)| {
+            let owner = marker.parent?;
+            if marker.kind != b'x'
+                || marker.target.is_some()
+                || marker.page != sheet.page
+                || nodes[owner].kind != b'('
+            {
+                return None;
+            }
+            let input = *latest.get(&marker.tag)?;
+            if parsed.inputs[input].1.trim().is_empty() {
+                return None;
+            }
+            let line = u32::try_from(marker.line).ok().filter(|&line| line > 0)?;
+            let compiler_column = usize::try_from(marker.column).ok().filter(|&col| col > 1);
+            Some(DirectRecord {
+                anchor: DirectEvidence {
+                    occurrence,
+                    input,
+                    line,
+                    compiler_column,
+                },
+                extent: nodes[owner].data_box_v(),
+                marker: Point {
+                    h: marker.h,
+                    v: marker.v,
+                },
+            })
+        })
+        .filter(|record| supports_point(record, point))
+        .map(|record| {
+            let evidence = record.anchor;
+            let (input_tag, spelling) = &parsed.inputs[evidence.input];
+            DirectOccurrence {
+                page: sheet.page,
+                occurrence: evidence.occurrence,
+                input_tag: *input_tag,
+                file: spelling.trim().to_owned(),
+                line: evidence.line,
+                compiler_column: evidence.compiler_column,
+            }
+        })
+        .collect())
+}
+
+#[cfg(test)]
+#[path = "direct_sheet_tests.rs"]
+mod direct_sheet_tests;
