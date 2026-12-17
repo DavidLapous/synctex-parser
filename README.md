@@ -14,7 +14,7 @@ Add `synctex-parser` to your crate (`cargo add synctex-parser`) or `Cargo.toml`:
 
 ```toml
 [dependencies]
-synctex-parser = "0.1.2"
+synctex-parser = "0.2"
 ```
 
 ```rust,no_run
@@ -58,3 +58,8 @@ fn main() -> std::io::Result<()> {
 }
 ```
 
+## Migrating to 0.2
+
+The `resolve_forward_with_selector` callback now receives the compiler anchor
+as an index into the supplied candidate slice and returns an index into that
+same slice. Return the anchor index to keep the compiler's choice.
